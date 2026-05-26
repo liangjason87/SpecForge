@@ -234,8 +234,9 @@ def main():
             )
 
     if args.skip_launch_server:
-        batch_size = configs[0][0] if len(configs) > 0 else 8
-        run_benchmarks(batch_size, None, None, None)
+        # Iterate over each config even when skipping server launch
+        for batch_size, steps, topk, num_draft_tokens in configs:
+            run_benchmarks(batch_size, steps, topk, num_draft_tokens)
     else:
         # we itearate over each config from args
         for batch_size, steps, topk, num_draft_tokens in configs:
