@@ -40,6 +40,21 @@ python bench_eagle3.py \
     --benchmark-list mtbench:80 \
     --dtype bfloat16 \
     --skip-launch-server
+
+
+or if you want to target an Azure ML MIR endpoint (OpenAI-compatible) with
+Bearer token auth and a traffic group header:
+
+python bench_eagle3.py \
+    --aml-endpoint-url https://<endpoint>.<region>.inference.ml.azure.com/v1/chat/completions \
+    --aml-bearer-token "$AZURE_ML_TOKEN" \
+    --aml-model-group <traffic-group-name> \
+    --aml-model-name gpt-oss-120b \
+    --config-list 1,0,0,0 4,0,0,0 \
+    --benchmark-list mtbench:20 gsm8k:20
+
+When --aml-endpoint-url is provided, the script does not launch a local
+SGLang server and the --host / --port arguments are ignored.
 """
 import argparse
 import json
@@ -95,6 +110,38 @@ def parse_args():
         action="store_true",
         default=False,
     )
+
+    # Azure ML MIR endpoint support
+    aml_group = parser.add_argument_group("azure ml endpoint")
+    aml_group.add_argument(
+        "--aml-endpoint-url",
+        type=str,
+        default=None,
+        help=(
+            "Azure ML MIR endpoint URL (OpenAI-compatible). Example: "
+            "https://your-endpoint.region.inference.ml.azure.com/v1/chat/completions. "
+            "When provided, requests are sent here instead of a local SGLang server."
+        ),
+    )
+    aml_group.add_argument(
+        "--aml-bearer-token",
+        type=str,
+        default=None,
+        help="Bearer token used to authenticate against the Azure ML MIR endpoint.",
+    )
+    aml_group.add_argument(
+        "--aml-model-group",
+        type=str,
+        default=None,
+        help="Value for the 'azureml-model-group' header used for traffic routing.",
+    )
+    aml_group.add_argument(
+        "--aml-model-name",
+        type=str,
+        default="model",
+        help="Model name to send in requests to the Azure ML endpoint. Defaults to 'model'.",
+    )
+
     return parser.parse_args()
 
 
@@ -200,10 +247,13 @@ def main():
         benchmark_list.append((bench_name, num_prompts, subset))
     assert len(benchmark_list) != 0, "the number of benchmark list is 0"
 
+    use_aml = args.aml_endpoint_url is not None
     base_url = f"http://localhost:{args.port}"
 
     results = {}
-    results["model"] = server_args.speculative_draft_model_path
+    results["model"] = (
+        args.aml_model_name if use_aml else server_args.speculative_draft_model_path
+    )
 
     def run_benchmarks(batch_size: int, steps: int, topk: int, num_draft_tokens: int):
         for benchmark_name, num_prompts, subset in benchmark_list:
@@ -217,9 +267,17 @@ def main():
             else:
                 benchmarker = benchmarkder_cls(num_samples=num_prompts, subset=subset)
             metrics_list = benchmarker.run(
-                host=args.host, port=args.port, batch_size=batch_size
+                host=args.host,
+                port=args.port,
+                batch_size=batch_size,
+                aml_endpoint_url=args.aml_endpoint_url,
+                aml_bearer_token=args.aml_bearer_token,
+                aml_model_group=args.aml_model_group,
+                aml_model_name=args.aml_model_name,
             )
-            send_flush_cache_request(base_url)
+            if not use_aml:
+                # /flush_cache is an SGLang-native route; skip for remote AML endpoints
+                send_flush_cache_request(base_url)
             if benchmark_name not in results:
                 results[benchmark_name] = []
             results[benchmark_name].append(
@@ -233,7 +291,15 @@ def main():
                 )
             )
 
-    if args.skip_launch_server:
+    if use_aml:
+        # When targeting an Azure ML endpoint, never launch a local server.
+        if not args.skip_launch_server:
+            print(
+                "Note: --aml-endpoint-url provided; skipping local SGLang server launch."
+            )
+        for batch_size, steps, topk, num_draft_tokens in configs:
+            run_benchmarks(batch_size, steps, topk, num_draft_tokens)
+    elif args.skip_launch_server:
         # Iterate over each config even when skipping server launch
         for batch_size, steps, topk, num_draft_tokens in configs:
             run_benchmarks(batch_size, steps, topk, num_draft_tokens)
